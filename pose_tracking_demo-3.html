@@ -1,0 +1,585 @@
+<!DOCTYPE html>
+<html lang="ja">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>下腿トラッキング & 3Dモデル表示</title>
+    <style>
+      body {
+        margin: 0;
+        padding: 20px;
+        font-family: Arial, sans-serif;
+        background: #1a1a1a;
+        color: white;
+      }
+      .container {
+        position: relative;
+        width: 100%;
+        height: 80vh;
+        max-width: 1200px;
+        margin: 0 auto;
+      }
+      .video-container {
+        width: 100%;
+        height: 100%;
+        position: relative;
+      }
+      video {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        border-radius: 10px;
+      }
+      .canvas-overlay {
+        position: absolute;
+        top: 0;
+        left: 0;
+        width: 100%;
+        height: 100%;
+        pointer-events: none;
+        z-index: 10;
+      }
+      .three-overlay {
+        position: absolute;
+        top: 0;
+        left: 0;
+        width: 100%;
+        height: 100%;
+        pointer-events: none;
+        z-index: 5;
+        border-radius: 10px;
+        overflow: hidden;
+      }
+      .controls {
+        margin-bottom: 20px;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 10px;
+        align-items: center;
+      }
+      button {
+        padding: 10px 20px;
+        background: #4caf50;
+        color: white;
+        border: none;
+        border-radius: 5px;
+        cursor: pointer;
+      }
+      button:hover {
+        background: #45a049;
+      }
+      button:disabled {
+        background: #666;
+        cursor: not-allowed;
+      }
+      .file-input-group {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+      input[type="file"] {
+        padding: 8px;
+        background: #333;
+        color: white;
+        border: 1px solid #666;
+        border-radius: 5px;
+      }
+      .model-controls {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+      label {
+        font-size: 14px;
+      }
+      input[type="range"] {
+        width: 100px;
+      }
+      .status {
+        padding: 10px;
+        background: #333;
+        border-radius: 5px;
+        margin-bottom: 20px;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>下腿トラッキング & 3Dモデル表示デモ</h1>
+
+    <div class="status" id="status">初期化中...</div>
+
+    <div class="controls">
+      <button id="startBtn">カメラ開始</button>
+      <button id="stopBtn" disabled>停止</button>
+
+      <div class="file-input-group">
+        <label for="stlFile">STLファイル:</label>
+        <input type="file" id="stlFile" accept=".stl" />
+        <button id="loadDefaultBtn">デフォルトモデル</button>
+      </div>
+
+      <div class="model-controls">
+        <label for="scaleSlider">サイズ:</label>
+        <input
+          type="range"
+          id="scaleSlider"
+          min="0.5"
+          max="3"
+          step="0.1"
+          value="1"
+        />
+        <span id="scaleValue">1.0</span>
+      </div>
+    </div>
+
+    <div class="container">
+      <div class="video-container">
+        <video id="video" autoplay muted playsinline></video>
+        <div class="three-overlay" id="threeContainer"></div>
+        <canvas class="canvas-overlay" id="canvas"></canvas>
+      </div>
+    </div>
+
+    <!-- MediaPipe -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/pose/pose.js"></script>
+
+    <!-- Three.js -->
+    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/build/three.min.js"></script>
+
+    <!-- STL Loader -->
+    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/loaders/STLLoader.js"></script>
+
+    <script>
+      class PoseTracker {
+        constructor() {
+          this.video = document.getElementById("video");
+          this.canvas = document.getElementById("canvas");
+          this.canvasCtx = this.canvas.getContext("2d");
+          this.threeContainer = document.getElementById("threeContainer");
+          this.status = document.getElementById("status");
+
+          this.pose = null;
+          this.camera = null;
+          this.isRunning = false;
+
+          // Three.js setup
+          this.scene = null;
+          this.threeCamera = null;
+          this.renderer = null;
+          this.leftLegModel = null;
+          this.rightLegModel = null;
+          this.modelScale = 1.0;
+          this.stlLoader = null;
+          this.originalSTLGeometry = null;
+
+          this.initThreeJS();
+          this.initMediaPipe();
+          this.setupEventListeners();
+        }
+
+        initThreeJS() {
+          // Scene
+          this.scene = new THREE.Scene();
+          // Transparent background for overlay
+
+          // Camera
+          this.threeCamera = new THREE.PerspectiveCamera(
+            75,
+            this.threeContainer.offsetWidth / this.threeContainer.offsetHeight,
+            0.1,
+            1000
+          );
+          this.threeCamera.position.set(0, 0, 5);
+
+          // Renderer with transparent background
+          this.renderer = new THREE.WebGLRenderer({
+            antialias: true,
+            alpha: true,
+            premultipliedAlpha: false,
+          });
+          this.renderer.setClearColor(0x000000, 0); // Transparent
+          this.renderer.setSize(
+            this.threeContainer.offsetWidth,
+            this.threeContainer.offsetHeight
+          );
+          this.threeContainer.appendChild(this.renderer.domElement);
+
+          // Lighting
+          const ambientLight = new THREE.AmbientLight(0x404040, 0.8);
+          this.scene.add(ambientLight);
+
+          const directionalLight = new THREE.DirectionalLight(0xffffff, 1.0);
+          directionalLight.position.set(10, 10, 5);
+          this.scene.add(directionalLight);
+
+          // Create leg models (cylinders representing legs)
+          this.createLegModels();
+
+          // Initialize STL Loader
+          this.initSTLLoader();
+
+          // Start render loop
+          this.animate();
+        }
+
+        initSTLLoader() {
+          this.stlLoader = new THREE.STLLoader();
+        }
+
+        createLegModels() {
+          // Left leg - more vibrant and visible
+          const leftGeometry = new THREE.CylinderGeometry(0.15, 0.12, 2, 8);
+          const leftMaterial = new THREE.MeshPhongMaterial({
+            color: 0x00ff00,
+            transparent: true,
+            opacity: 0.9,
+            emissive: 0x004400,
+          });
+          this.leftLegModel = new THREE.Mesh(leftGeometry, leftMaterial);
+          this.leftLegModel.visible = false;
+          this.scene.add(this.leftLegModel);
+
+          // Right leg - more vibrant and visible
+          const rightGeometry = new THREE.CylinderGeometry(0.15, 0.12, 2, 8);
+          const rightMaterial = new THREE.MeshPhongMaterial({
+            color: 0x0088ff,
+            transparent: true,
+            opacity: 0.9,
+            emissive: 0x001144,
+          });
+          this.rightLegModel = new THREE.Mesh(rightGeometry, rightMaterial);
+          this.rightLegModel.visible = false;
+          this.scene.add(this.rightLegModel);
+        }
+
+        initMediaPipe() {
+          this.pose = new Pose({
+            locateFile: (file) => {
+              return `https://cdn.jsdelivr.net/npm/@mediapipe/pose/${file}`;
+            },
+          });
+
+          this.pose.setOptions({
+            modelComplexity: 1,
+            smoothLandmarks: true,
+            enableSegmentation: false,
+            smoothSegmentation: false,
+            minDetectionConfidence: 0.5,
+            minTrackingConfidence: 0.5,
+          });
+
+          this.pose.onResults((results) => {
+            this.onResults(results);
+          });
+        }
+
+        setupEventListeners() {
+          document.getElementById("startBtn").addEventListener("click", () => {
+            this.startCamera();
+          });
+
+          document.getElementById("stopBtn").addEventListener("click", () => {
+            this.stopCamera();
+          });
+
+          document.getElementById("stlFile").addEventListener("change", (e) => {
+            this.loadSTLFile(e.target.files[0]);
+          });
+
+          document
+            .getElementById("loadDefaultBtn")
+            .addEventListener("click", () => {
+              this.loadDefaultModel();
+            });
+
+          document
+            .getElementById("scaleSlider")
+            .addEventListener("input", (e) => {
+              this.modelScale = parseFloat(e.target.value);
+              document.getElementById("scaleValue").textContent =
+                this.modelScale.toFixed(1);
+              this.updateModelScale();
+            });
+
+          window.addEventListener("resize", () => {
+            this.onWindowResize();
+          });
+        }
+
+        async startCamera() {
+          try {
+            this.status.textContent = "カメラを初期化中...";
+
+            const stream = await navigator.mediaDevices.getUserMedia({
+              video: { width: 640, height: 480 },
+            });
+
+            this.video.srcObject = stream;
+
+            this.camera = new Camera(this.video, {
+              onFrame: async () => {
+                await this.pose.send({ image: this.video });
+              },
+              width: 640,
+              height: 480,
+            });
+
+            await this.camera.start();
+
+            this.isRunning = true;
+            this.status.textContent = "動作中 - 人物の前に立ってください";
+            document.getElementById("startBtn").disabled = true;
+            document.getElementById("stopBtn").disabled = false;
+          } catch (error) {
+            console.error("カメラの初期化に失敗:", error);
+            this.status.textContent = "カメラの初期化に失敗しました";
+          }
+        }
+
+        stopCamera() {
+          if (this.camera) {
+            this.camera.stop();
+          }
+
+          if (this.video.srcObject) {
+            this.video.srcObject.getTracks().forEach((track) => track.stop());
+          }
+
+          this.isRunning = false;
+          this.status.textContent = "停止中";
+          document.getElementById("startBtn").disabled = false;
+          document.getElementById("stopBtn").disabled = true;
+
+          // Hide 3D models
+          this.leftLegModel.visible = false;
+          this.rightLegModel.visible = false;
+        }
+
+        loadSTLFile(file) {
+          if (!file) return;
+
+          this.status.textContent = "STLファイルを読み込み中...";
+
+          const reader = new FileReader();
+          reader.onload = (e) => {
+            try {
+              const contents = e.target.result;
+              const geometry = this.stlLoader.parse(contents);
+
+              // Center and normalize the geometry
+              geometry.computeBoundingBox();
+              const center = new THREE.Vector3();
+              geometry.boundingBox.getCenter(center);
+              geometry.translate(-center.x, -center.y, -center.z);
+
+              // Scale to appropriate size
+              const size = new THREE.Vector3();
+              geometry.boundingBox.getSize(size);
+              const maxDimension = Math.max(size.x, size.y, size.z);
+              const scale = 2 / maxDimension; // Make it about 2 units tall
+              geometry.scale(scale, scale, scale);
+
+              this.originalSTLGeometry = geometry.clone();
+              this.replaceModelsWithSTL(geometry);
+
+              this.status.textContent = "STLモデルを読み込みました";
+            } catch (error) {
+              console.error("STL loading error:", error);
+              this.status.textContent = "STLファイルの読み込みに失敗しました";
+            }
+          };
+          reader.readAsArrayBuffer(file);
+        }
+
+        loadDefaultModel() {
+          this.originalSTLGeometry = null;
+          this.createLegModels();
+          this.status.textContent = "デフォルトモデルに戻しました";
+        }
+
+        replaceModelsWithSTL(geometry) {
+          // Remove existing models
+          if (this.leftLegModel) {
+            this.scene.remove(this.leftLegModel);
+          }
+          if (this.rightLegModel) {
+            this.scene.remove(this.rightLegModel);
+          }
+
+          // Create new STL-based models
+          const leftMaterial = new THREE.MeshPhongMaterial({
+            color: 0x00ff00,
+            transparent: true,
+            opacity: 0.9,
+            emissive: 0x004400,
+          });
+          this.leftLegModel = new THREE.Mesh(geometry.clone(), leftMaterial);
+          this.leftLegModel.visible = false;
+          this.scene.add(this.leftLegModel);
+
+          const rightMaterial = new THREE.MeshPhongMaterial({
+            color: 0x0088ff,
+            transparent: true,
+            opacity: 0.9,
+            emissive: 0x001144,
+          });
+          this.rightLegModel = new THREE.Mesh(geometry.clone(), rightMaterial);
+          this.rightLegModel.visible = false;
+          this.scene.add(this.rightLegModel);
+        }
+
+        updateModelScale() {
+          if (this.leftLegModel && this.rightLegModel) {
+            // Apply base scale for STL models
+            const baseScale = this.originalSTLGeometry ? 1 : 1;
+
+            this.leftLegModel.scale.set(
+              this.modelScale * baseScale,
+              this.modelScale * baseScale,
+              this.modelScale * baseScale
+            );
+            this.rightLegModel.scale.set(
+              this.modelScale * baseScale,
+              this.modelScale * baseScale,
+              this.modelScale * baseScale
+            );
+          }
+        }
+
+        onResults(results) {
+          // Update canvas size
+          this.canvas.width = this.video.videoWidth;
+          this.canvas.height = this.video.videoHeight;
+
+          // Clear canvas
+          this.canvasCtx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+
+          if (results.poseLandmarks) {
+            // Draw pose landmarks
+            drawConnectors(
+              this.canvasCtx,
+              results.poseLandmarks,
+              POSE_CONNECTIONS,
+              { color: "#00FF00", lineWidth: 4 }
+            );
+            drawLandmarks(this.canvasCtx, results.poseLandmarks, {
+              color: "#FF0000",
+              lineWidth: 2,
+            });
+
+            // Update 3D models
+            this.updateLegModels(results.poseLandmarks);
+
+            this.status.textContent = "人物を検出中 - 膝から足首をトラッキング";
+          } else {
+            this.status.textContent = "人物が検出されません";
+            this.leftLegModel.visible = false;
+            this.rightLegModel.visible = false;
+          }
+        }
+
+        updateLegModels(landmarks) {
+          // MediaPipe pose landmark indices
+          const LEFT_KNEE = 25;
+          const LEFT_ANKLE = 27;
+          const RIGHT_KNEE = 26;
+          const RIGHT_ANKLE = 28;
+
+          // Update left leg
+          if (landmarks[LEFT_KNEE] && landmarks[LEFT_ANKLE]) {
+            this.updateLegModel(
+              this.leftLegModel,
+              landmarks[LEFT_KNEE],
+              landmarks[LEFT_ANKLE]
+            );
+            this.leftLegModel.visible = true;
+          } else {
+            this.leftLegModel.visible = false;
+          }
+
+          // Update right leg
+          if (landmarks[RIGHT_KNEE] && landmarks[RIGHT_ANKLE]) {
+            this.updateLegModel(
+              this.rightLegModel,
+              landmarks[RIGHT_KNEE],
+              landmarks[RIGHT_ANKLE]
+            );
+            this.rightLegModel.visible = true;
+          } else {
+            this.rightLegModel.visible = false;
+          }
+        }
+
+        updateLegModel(model, kneePoint, anklePoint) {
+          // Convert normalized coordinates to 3D space
+          const knee3D = new THREE.Vector3(
+            (kneePoint.x - 0.5) * 6,
+            -(kneePoint.y - 0.5) * 6,
+            -kneePoint.z * 2
+          );
+
+          const ankle3D = new THREE.Vector3(
+            (anklePoint.x - 0.5) * 6,
+            -(anklePoint.y - 0.5) * 6,
+            -anklePoint.z * 2
+          );
+
+          // Calculate position (center between knee and ankle)
+          const center = new THREE.Vector3()
+            .addVectors(knee3D, ankle3D)
+            .multiplyScalar(0.5);
+
+          model.position.copy(center);
+
+          // Calculate orientation
+          const direction = new THREE.Vector3()
+            .subVectors(ankle3D, knee3D)
+            .normalize();
+
+          // For STL models, we need different scaling approach
+          if (this.originalSTLGeometry) {
+            // Apply uniform scale for STL models
+            const scale = this.modelScale;
+            model.scale.set(scale, scale, scale);
+          } else {
+            // Calculate length and scale for default cylinder
+            const length = knee3D.distanceTo(ankle3D);
+            model.scale.y = (length / 2) * this.modelScale;
+            model.scale.x = this.modelScale;
+            model.scale.z = this.modelScale;
+          }
+
+          // Orient the model
+          const up = new THREE.Vector3(0, 1, 0);
+          const quaternion = new THREE.Quaternion().setFromUnitVectors(
+            up,
+            direction
+          );
+          model.setRotationFromQuaternion(quaternion);
+        }
+
+        animate() {
+          requestAnimationFrame(() => this.animate());
+          this.renderer.render(this.scene, this.threeCamera);
+        }
+
+        onWindowResize() {
+          const width = this.threeContainer.offsetWidth;
+          const height = this.threeContainer.offsetHeight;
+
+          this.threeCamera.aspect = width / height;
+          this.threeCamera.updateProjectionMatrix();
+          this.renderer.setSize(width, height);
+        }
+      }
+
+      // Initialize when page loads
+      window.addEventListener("load", () => {
+        new PoseTracker();
+      });
+    </script>
+  </body>
+</html>
